@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+# Default configuration from local environment
 BASE_URL = os.getenv(
     "TMS_BASE_URL",
     "https://d2fx6o52qv8n2b.cloudfront.net"
@@ -16,18 +17,31 @@ BASE_URL = os.getenv(
 
 API_KEY = os.getenv("TMS_API_KEY")
 
+# Read Streamlit Cloud Secrets when available
+try:
+    import streamlit as st
+
+    API_KEY = st.secrets.get("TMS_API_KEY", API_KEY)
+    BASE_URL = st.secrets.get("TMS_BASE_URL", BASE_URL)
+
+except Exception:
+    pass
+
 
 class TMSClient:
 
-    def __init__(self):
-        if not API_KEY:
-            raise ValueError("TMS_API_KEY is missing from .env")
+    def __init__(self, api_key=None):
+
+        self.api_key = api_key or API_KEY
+
+        if not self.api_key:
+            raise ValueError("TMS API key is missing")
 
         self.base_url = BASE_URL.rstrip("/")
 
         self.client = httpx.Client(
             headers={
-                "Authorization": f"Bearer {API_KEY}",
+                "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json"
             },
             timeout=20
@@ -36,26 +50,42 @@ class TMSClient:
         self.request_times = deque()
 
     def _rate_limit(self):
-        """Limit requests to a safe rate."""
+        """Limit requests to 25 per minute."""
 
         now = time.monotonic()
 
-        while self.request_times and now - self.request_times[0] >= 60:
+        while (
+            self.request_times
+            and now - self.request_times[0] >= 60
+        ):
             self.request_times.popleft()
 
         if len(self.request_times) >= 25:
-            wait_time = 60 - (now - self.request_times[0])
+
+            wait_time = 60 - (
+                now - self.request_times[0]
+            )
+
             time.sleep(max(wait_time, 0))
 
             now = time.monotonic()
 
-            while self.request_times and now - self.request_times[0] >= 60:
+            while (
+                self.request_times
+                and now - self.request_times[0] >= 60
+            ):
                 self.request_times.popleft()
 
         self.request_times.append(time.monotonic())
 
-    def request(self, method, path, params=None, json=None,
-                idempotency_key=None):
+    def request(
+        self,
+        method,
+        path,
+        params=None,
+        json=None,
+        idempotency_key=None
+    ):
 
         url = f"{self.base_url}{path}"
 
@@ -78,13 +108,19 @@ class TMSClient:
                 )
 
                 if response.status_code == 429:
-                    wait = int(response.headers.get("Retry-After", "5"))
+
+                    wait = int(
+                        response.headers.get("Retry-After", "5")
+                    )
 
                     if attempt < 3:
                         time.sleep(wait)
                         continue
 
-                if response.status_code >= 500 and attempt < 3:
+                if (
+                    response.status_code >= 500
+                    and attempt < 3
+                ):
                     time.sleep(2 ** attempt)
                     continue
 
@@ -95,15 +131,27 @@ class TMSClient:
 
                 return response.json()
 
-            except (httpx.TimeoutException, httpx.TransportError):
+            except (
+                httpx.TimeoutException,
+                httpx.TransportError
+            ):
+
                 if attempt == 3:
                     raise
 
                 time.sleep(2 ** attempt)
 
-        raise RuntimeError("TMS request failed after retries")
+        raise RuntimeError(
+            "TMS request failed after retries"
+        )
 
-    def get_ndr_page(self, page=1, per_page=50, status="open"):
+    def get_ndr_page(
+        self,
+        page=1,
+        per_page=50,
+        status="open"
+    ):
+
         return self.request(
             "GET",
             "/v1/ndr",
@@ -115,12 +163,12 @@ class TMSClient:
         )
 
     def get_all_ndr_events(self, status="open"):
-        """Retrieve all NDR pages."""
 
         all_events = []
         page = 1
 
         while True:
+
             result = self.get_ndr_page(
                 page=page,
                 per_page=50,
@@ -128,45 +176,66 @@ class TMSClient:
             )
 
             if isinstance(result, list):
+
                 events = result
-                next_page = page + 1 if len(events) == 50 else None
+                next_page = (
+                    page + 1 if len(events) == 50 else None
+                )
 
             elif isinstance(result, dict):
+
                 events = result.get("data")
 
                 if events is None:
-                    for key in ("events", "ndr_events", "items", "results"):
+                    for key in (
+                        "events",
+                        "ndr_events",
+                        "items",
+                        "results"
+                    ):
                         if isinstance(result.get(key), list):
                             events = result[key]
                             break
 
                 if events is None:
-                    raise ValueError("Unknown NDR response format")
+                    raise ValueError(
+                        "Unknown NDR response format"
+                    )
 
                 next_page = result.get("next_page")
 
             else:
-                raise ValueError("Unexpected NDR response format")
+                raise ValueError(
+                    "Unexpected NDR response format"
+                )
 
             all_events.extend(events)
-
-            print(f"Fetched page {page}: {len(events)} records")
 
             if not next_page:
                 break
 
-            page = next_page if isinstance(next_page, int) else page + 1
+            page = (
+                next_page
+                if isinstance(next_page, int)
+                else page + 1
+            )
 
         return all_events
 
     def get_shipment(self, awb):
+
         return self.request(
             "GET",
             f"/v1/shipments/{awb}"
         )
 
-    def schedule_reattempt(self, awb, date, slot, note=""):
-        """Schedule a delivery reattempt safely."""
+    def schedule_reattempt(
+        self,
+        awb,
+        date,
+        slot,
+        note=""
+    ):
 
         return self.request(
             "POST",
@@ -176,11 +245,19 @@ class TMSClient:
                 "slot": slot,
                 "note": note
             },
-            idempotency_key=f"reattempt-{awb}-{date}-{slot}"
+            idempotency_key=(
+                f"reattempt-{awb}-{date}-{slot}"
+            )
         )
 
-    def update_address(self, awb, line1, landmark, city, pincode):
-        """Update address using a stable idempotency key."""
+    def update_address(
+        self,
+        awb,
+        line1,
+        landmark,
+        city,
+        pincode
+    ):
 
         unique_value = uuid.uuid5(
             uuid.NAMESPACE_URL,
@@ -196,16 +273,20 @@ class TMSClient:
                 "city": city,
                 "pincode": pincode
             },
-            idempotency_key=f"address-{awb}-{unique_value}"
+            idempotency_key=(
+                f"address-{awb}-{unique_value}"
+            )
         )
 
     def check_pincode(self, pincode):
+
         return self.request(
             "GET",
             f"/v1/pincodes/{pincode}"
         )
 
     def switch_to_prepaid(self, awb):
+
         return self.request(
             "POST",
             f"/v1/shipments/{awb}/payment-mode",
@@ -214,6 +295,7 @@ class TMSClient:
         )
 
     def confirm_rto(self, awb, reason):
+
         return self.request(
             "POST",
             f"/v1/shipments/{awb}/rto",
@@ -222,6 +304,7 @@ class TMSClient:
         )
 
     def opt_out(self, awb):
+
         return self.request(
             "POST",
             f"/v1/shipments/{awb}/opt-out",
